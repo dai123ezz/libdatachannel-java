@@ -1,0 +1,106 @@
+name: Android arm64 native
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-arm64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Find the arm64-v8a target and task names
+        id: target
+        run: |
+          # An unknown target makes the build fail and list the known classifiers.
+          OUT=$(./gradlew help --no-configuration-cache -Plibdatachannel.targets=__list__ 2>&1 || true)
+          CLASSIFIER=$(echo "$OUT" | sed -n 's/.*known targets: //p' | head -1 | tr ',' '\n' | tr -d ' ' | grep 'arm64-v8a' | head -1)
+          CLASSIFIER=${CLASSIFIER:-android-arm64-v8a}
+          TASK="compileNativeFor$(echo "$CLASSIFIER" | awk -F'[-_]' '{for(i=1;i<=NF;i++) printf "%s%s", toupper(substr($i,1,1)), tolower(substr($i,2))}')"
+          echo "classifier=$CLASSIFIER" >> "$GITHUB_OUTPUT"
+          echo "task=$TASK" >> "$GITHUB_OUTPUT"
+          echo "Known-target listing was:"
+          echo "$OUT" | grep -i 'known targets' || echo "(not found, using default $CLASSIFIER)"
+          echo "Using classifier=$CLASSIFIER task=$TASK"
+
+      - name: Build Android arm64 native
+        env:
+          CLASSIFIER: ${{ steps.target.outputs.classifier }}
+          TASK: ${{ steps.target.outputs.task }}
+        run: |
+          ./gradlew "$TASK" --max-workers=2 --no-configuration-cache \
+            -Plibdatachannel.targets="$CLASSIFIER" \
+            -Plibdatachannel.build-release-binaries=true
+
+      - name: Inspect the native library
+        env:
+          CLASSIFIER: ${{ steps.target.outputs.classifier }}
+        run: |
+          SO="build/dockcross/$CLASSIFIER/native/libdatachannel-java.so"
+          ls -la "$SO"
+          file "$SO" || true
+          echo "== NEEDED (bionic = liblog/libm/libdl/libc, no .so.6) =="
+          readelf -d "$SO" | grep -E 'NEEDED|SONAME' || true
+          echo "== alignment of LOAD segments =="
+          readelf -lW "$SO" | grep LOAD || true
+
+      - name: Compare JNI exports with the Java native methods
+        env:
+          CLASSIFIER: ${{ steps.target.outputs.classifier }}
+        run: |
+          ./gradlew compileJava --no-configuration-cache -Plibdatachannel.targets="$CLASSIFIER" -q
+          SO="build/dockcross/$CLASSIFIER/native/libdatachannel-java.so"
+          python3 - "$SO" <<'PY' | tee jni-report.txt
+          import re, subprocess, os, sys
+          so = sys.argv[1]
+          cp = 'build/classes/java/main'
+          classes = [os.path.join(r, f)[len(cp)+1:-6].replace('/', '.')
+                     for r, _, fs in os.walk(cp) for f in fs if f.endswith('.class')]
+          out = subprocess.run(['javap', '-p', '-cp', cp] + classes, capture_output=True, text=True).stdout
+          natives = []; cur = None
+          for line in out.splitlines():
+              m = re.match(r'^(?:[\w ]+\s)?(?:class|interface|enum)\s+([\w.$]+)', line)
+              if m and not line.startswith(' '):
+                  cur = m.group(1); continue
+              if ' native ' in line and cur:
+                  m = re.search(r'\bnative\b[^()]*?\b([A-Za-z_$][\w$]*)\s*\(', line)
+                  if m: natives.append((cur, m.group(1)))
+          mc = lambda s: s.replace('_', '_1').replace('.', '_').replace('$', '_00024')
+          dyn = subprocess.run(['readelf', '-W', '--dyn-syms', so], capture_output=True, text=True).stdout
+          syms = set()
+          for l in dyn.splitlines():
+              p = l.split()
+              if len(p) >= 8 and p[6] != 'UND' and p[7].startswith('Java_'):
+                  syms.add(p[7].split('@')[0])
+          miss = []
+          for c, m in natives:
+              base = 'Java_' + mc(c) + '_' + m.replace('_', '_1').replace('$', '_00024')
+              if not any(s == base or s.startswith(base + '__') for s in syms):
+                  miss.append((c, m))
+          print(len(natives), 'native methods;', len(natives) - len(miss), 'exported by the .so;', len(miss), 'MISSING')
+          for c, m in miss:
+              print('  ', c.split('.')[-1] + '.' + m)
+          PY
+          echo "git revision: $(git rev-parse HEAD)" | tee -a jni-report.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libdatachannel-android-arm64
+          path: |
+            build/dockcross/${{ steps.target.outputs.classifier }}/native/libdatachannel-java.so
+            jni-report.txt
+          if-no-files-found: error
